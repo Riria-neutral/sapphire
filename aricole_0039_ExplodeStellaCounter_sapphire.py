@@ -67,10 +67,9 @@ def list_rooms(game_id: str = ""):
         _cleanup_expired_rooms()
         items = []
         for code, room in _rooms.items():
-            if room.get("started"):
-                continue
             if game_id and room.get("game_id", "") != game_id:
                 continue
+            parts = room.get("participants") or {}
             items.append({
                 "room_code": code,
                 "host_name": room["players"].get(0, {}).get("name", "Host"),
@@ -78,7 +77,10 @@ def list_rooms(game_id: str = ""):
                 "max_players": room["max_players"],
                 "message": room.get("message", ""),
                 "has_password": bool(room.get("password")),
+                "started": bool(room.get("started")),
                 "is_full": len(room["players"]) >= room["max_players"],
+                "participant_names": [p.get("name", "") for p in parts.values()],
+                "disconnected_names": [p.get("name", "") for s, p in parts.items() if s != 0 and not p.get("connected", True)],
                 "created_at": room.get("created_at", 0),
             })
         items.sort(key=lambda x: x["created_at"], reverse=True)
@@ -103,6 +105,7 @@ def create_room(req: CreateRoomReq):
             "started": False,
             "created_at": time.time(),
             "players": {0: {"token": host_token, "name": host_name}},
+            "participants": {0: {"name": host_name, "connected": True}},
             "queues": {0: []},
             "last_active": time.time(),
         }
@@ -112,22 +115,48 @@ def create_room(req: CreateRoomReq):
 @app.post("/rooms/join")
 def join_room(req: JoinRoomReq):
     code = str(req.room_code or "").strip()
+    pname = (req.player_name or "Player").strip()[:20] or "Player"
     with _lock:
         _cleanup_expired_rooms()
         room = _rooms.get(code)
         if not room:
             raise HTTPException(status_code=404, detail="指定された部屋が見つかりません。")
-        if room.get("started"):
-            raise HTTPException(status_code=409, detail="すでに対局が開始されています。")
         if room.get("password") and str(req.password or "").strip() != room["password"]:
             raise HTTPException(status_code=403, detail="パスワードが違います。")
+        if room.get("started"):
+            parts = room.setdefault("participants", {})
+            rejoin_slot = next(
+                (s for s, p in parts.items() if s != 0 and p.get("name") == pname and (not p.get("connected", True) or s not in room["players"])),
+                None,
+            )
+            if rejoin_slot is None:
+                raise HTTPException(status_code=409, detail="すでに対戦中です（元の参加プレイヤー名のみ再入室できます）。")
+            token = secrets.token_urlsafe(16)
+            room["players"][rejoin_slot] = {"token": token, "name": pname}
+            room["queues"][rejoin_slot] = []
+            parts[rejoin_slot] = {"name": pname, "connected": True}
+            room["last_active"] = time.time()
+            room["queues"][0].append({
+                "from_slot": rejoin_slot,
+                "payload": {"type": "hello", "name": pname, "slot": rejoin_slot, "rejoin": True},
+            })
+            return {
+                "room_code": code,
+                "token": token,
+                "player_slot": rejoin_slot,
+                "max_players": room["max_players"],
+                "host_name": room["players"].get(0, {}).get("name", "Host"),
+                "message": room.get("message", ""),
+                "meta": room["meta"],
+                "started": True,
+            }
         if len(room["players"]) >= room["max_players"]:
             raise HTTPException(status_code=409, detail="部屋が満員です。")
         used_slots = set(room["players"].keys())
         next_slot = next(i for i in range(room["max_players"]) if i not in used_slots)
         token = secrets.token_urlsafe(16)
-        pname = (req.player_name or "Player").strip()[:20] or "Player"
         room["players"][next_slot] = {"token": token, "name": pname}
+        room.setdefault("participants", {})[next_slot] = {"name": pname, "connected": True}
         room["queues"][next_slot] = []
         room["last_active"] = time.time()
         room["queues"][0].append({
@@ -142,6 +171,7 @@ def join_room(req: JoinRoomReq):
             "host_name": room["players"].get(0, {}).get("name", "Host"),
             "message": room.get("message", ""),
             "meta": room["meta"],
+            "started": False,
         }
 
 
@@ -207,6 +237,11 @@ def close_room(room_code: str, token: str):
             if slot is not None:
                 room["players"].pop(slot, None)
                 room["queues"].pop(slot, None)
+                if room.get("started"):
+                    if slot in room.get("participants", {}):
+                        room["participants"][slot]["connected"] = False
+                else:
+                    room.get("participants", {}).pop(slot, None)
                 if 0 in room["queues"]:
                     room["queues"][0].append({"from_slot": slot, "payload": {"type": "_disconnected", "slot": slot}})
         return {"ok": True}
