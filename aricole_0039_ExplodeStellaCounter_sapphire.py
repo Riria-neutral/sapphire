@@ -11,6 +11,7 @@ app = FastAPI()
 _lock = threading.Lock()
 _rooms = {}
 ROOM_TTL_SEC = 7200  # 2時間無通信の部屋を自動削除
+ROOM_IDLE_EMPTY_SEC = 45  # 全員から45秒以上通信が途絶えた無人部屋を自動削除
 
 
 class CreateRoomReq(BaseModel):
@@ -40,7 +41,17 @@ class StartRoomReq(BaseModel):
 
 def _cleanup_expired_rooms():
     now = time.time()
-    expired = [k for k, v in _rooms.items() if now - v["last_active"] > ROOM_TTL_SEC]
+    expired = []
+    for k, v in _rooms.items():
+        if now - v["last_active"] > ROOM_TTL_SEC:
+            expired.append(k)
+            continue
+        players = v.get("players") or {}
+        if not players:
+            expired.append(k)
+            continue
+        if all(now - p.get("last_seen", v["last_active"]) > ROOM_IDLE_EMPTY_SEC for p in players.values()):
+            expired.append(k)
     for k in expired:
         _rooms.pop(k, None)
 
@@ -104,7 +115,7 @@ def create_room(req: CreateRoomReq):
             "meta": dict(req.meta or {}),
             "started": False,
             "created_at": time.time(),
-            "players": {0: {"token": host_token, "name": host_name}},
+            "players": {0: {"token": host_token, "name": host_name, "last_seen": time.time()}},
             "participants": {0: {"name": host_name, "connected": True}},
             "queues": {0: []},
             "last_active": time.time(),
@@ -132,7 +143,7 @@ def join_room(req: JoinRoomReq):
             if rejoin_slot is None:
                 raise HTTPException(status_code=409, detail="すでに対戦中です（元の参加プレイヤー名のみ再入室できます）。")
             token = secrets.token_urlsafe(16)
-            room["players"][rejoin_slot] = {"token": token, "name": pname}
+            room["players"][rejoin_slot] = {"token": token, "name": pname, "last_seen": time.time()}
             room["queues"][rejoin_slot] = []
             parts[rejoin_slot] = {"name": pname, "connected": True}
             room["last_active"] = time.time()
@@ -155,7 +166,7 @@ def join_room(req: JoinRoomReq):
         used_slots = set(room["players"].keys())
         next_slot = next(i for i in range(room["max_players"]) if i not in used_slots)
         token = secrets.token_urlsafe(16)
-        room["players"][next_slot] = {"token": token, "name": pname}
+        room["players"][next_slot] = {"token": token, "name": pname, "last_seen": time.time()}
         room.setdefault("participants", {})[next_slot] = {"name": pname, "connected": True}
         room["queues"][next_slot] = []
         room["last_active"] = time.time()
@@ -184,7 +195,10 @@ def start_room(room_code: str, req: StartRoomReq):
         if req.token != room["host_token"]:
             raise HTTPException(status_code=403, detail="ホストのみ開始できます。")
         room["started"] = True
-        room["last_active"] = time.time()
+        now = time.time()
+        room["last_active"] = now
+        if 0 in room["players"]:
+            room["players"][0]["last_seen"] = now
         return {"ok": True}
 
 
@@ -197,7 +211,9 @@ def send_msg(room_code: str, req: SendMsgReq):
         sender_slot = next((s for s, p in room["players"].items() if p["token"] == req.token), None)
         if sender_slot is None:
             raise HTTPException(status_code=403, detail="認証エラーです。")
-        room["last_active"] = time.time()
+        now = time.time()
+        room["last_active"] = now
+        room["players"][sender_slot]["last_seen"] = now
         item = {"from_slot": sender_slot, "payload": req.payload}
         if req.target_slot is not None:
             if req.target_slot in room["queues"]:
@@ -218,7 +234,9 @@ def poll_msgs(room_code: str, token: str):
         slot = next((s for s, p in room["players"].items() if p["token"] == token), None)
         if slot is None:
             raise HTTPException(status_code=403, detail="認証エラーです。")
-        room["last_active"] = time.time()
+        now = time.time()
+        room["last_active"] = now
+        room["players"][slot]["last_seen"] = now
         msgs = list(room["queues"].get(slot, []))
         room["queues"][slot] = []
         return {"messages": msgs}
@@ -244,6 +262,8 @@ def close_room(room_code: str, token: str):
                     room.get("participants", {}).pop(slot, None)
                 if 0 in room["queues"]:
                     room["queues"][0].append({"from_slot": slot, "payload": {"type": "_disconnected", "slot": slot}})
+                if not room["players"]:
+                    _rooms.pop(room_code, None)
         return {"ok": True}
 
 
