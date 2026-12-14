@@ -89,6 +89,7 @@ def list_rooms(game_id: str = ""):
                 "message": room.get("message", ""),
                 "has_password": bool(room.get("password")),
                 "started": bool(room.get("started")),
+                "meta": room.get("meta") or {},
                 "is_full": len(room["players"]) >= room["max_players"],
                 "participant_names": [p.get("name", "") for p in parts.values()],
                 "disconnected_names": [p.get("name", "") for s, p in parts.items() if s != 0 and not p.get("connected", True)],
